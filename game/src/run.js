@@ -13,7 +13,7 @@ export function newRun(seed) {
     player: { hp: 72, maxHp: 72, gold: 60, deck: starterDeck(), potions: ['fire'], relics: ['lantern'] },
     map: generateMap(rng), currentNodeId: null, floor: 0,
     combat: null, reward: null, shop: null, event: null, restMode: null,
-    selectedUid: null, log: [], floaters: [], deckView: false,
+    selectedUid: null, targetUid: null, shakeUid: null, log: [], floaters: [], deckView: false,
     stats: { kills: 0, cardsPlayed: 0, turns: 1, rooms: 0 },
   };
   return state;
@@ -22,7 +22,7 @@ export function newRun(seed) {
 export function toMap(state, message = '') {
   state.screen = 'map';
   state.combat = null; state.reward = null; state.shop = null; state.event = null;
-  state.restMode = null; state.selectedUid = null; state.floaters = [];
+  state.restMode = null; state.selectedUid = null; state.targetUid = null; state.shakeUid = null; state.floaters = [];
   state.message = message;
 }
 
@@ -137,9 +137,14 @@ export function buyShopItem(state, kind, index = 0) {
   }
   return true;
 }
+export const MIN_DECK = 5;
 export function removeCardAtShop(state, uid) {
   const shop = state.shop;
   if (!shop?.removing || shop.removed || state.player.gold < shop.removePrice) return false;
+  if (state.player.deck.length <= MIN_DECK) {
+    state.message = 'The pedlar refuses: a deck thinner than 5 cards cannot climb.';
+    return false;
+  }
   const idx = state.player.deck.findIndex((c) => c.uid === uid);
   if (idx < 0) return false;
   const [gone] = state.player.deck.splice(idx, 1);
@@ -186,6 +191,7 @@ const EVENTS = [
         return `${cardDef(card).name} is added to your deck.`;
       } },
       { label: 'Tear out a page — remove a random card, lose 6 HP', apply(s) {
+        if (s.player.deck.length <= MIN_DECK) return 'Your deck is already too thin to tear from.';
         s.player.hp = Math.max(1, s.player.hp - 6);
         const idx = s.rng.int(0, s.player.deck.length - 1);
         const [gone] = s.player.deck.splice(idx, 1);

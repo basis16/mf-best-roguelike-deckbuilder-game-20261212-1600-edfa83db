@@ -1,7 +1,8 @@
 // logic.test.mjs — headless checks of the core rules: node tests/logic.test.mjs
 import assert from 'node:assert';
-import { newRun, enterNode, resolveCombatEnd, claimRewardCard } from '../game/src/run.js';
-import { playCard, endTurn, calcDamage, usePotion } from '../game/src/combat.js';
+import { newRun, enterNode, resolveCombatEnd, claimRewardCard, removeCardAtShop } from '../game/src/run.js';
+import { playCard, endTurn, calcDamage, usePotion, startCombat, incomingDamage, previewCardDamage } from '../game/src/combat.js';
+import { intentText, intentTotal } from '../game/src/enemies.js';
 import { reachableNodes } from '../game/src/map.js';
 import { makeCard } from '../game/src/cards.js';
 
@@ -91,4 +92,67 @@ for (let seed = 1; seed <= 30; seed++) {
   }
   assert.ok(['victory', 'defeat'].includes(run.screen), `seed ${seed} ended in ${run.screen}`);
 }
-console.log('All Emberfall Reliquary logic tests passed (incl. 30 simulated full runs).');
+
+// --- Revision checks: truthful intents, previews, block expiry, boss phase ---
+{
+  const run = newRun(4242);
+  startCombat(run, ['weaver'], 'battle');
+  const weaver = run.combat.enemies[0];
+  weaver.intent = { kind: 'attack', dmg: 6, hits: 3, label: 'Threadstorm' };
+  weaver.strength = 2; weaver.status.weak = 1; run.combat.playerStatus.vulnerable = 1;
+  // per hit: floor((6+2)*0.75)=6, then floor(6*1.5)=9; total 27.
+  assert.equal(intentTotal(weaver, run.combat.playerStatus), 27);
+  assert.equal(intentText(weaver, run.combat.playerStatus), '⚔️ 9×3 = 27');
+  assert.equal(incomingDamage(run), 27);
+  // An enemy Burn will finish tonight never attacks: excluded from incoming.
+  weaver.hp = 4; weaver.status.burn = 5;
+  assert.equal(incomingDamage(run), 0);
+}
+{
+  const run = newRun(99);
+  startCombat(run, ['golem'], 'battle');
+  const golem = run.combat.enemies[0];
+  golem.block = 10; golem.status.burn = 3; golem.status.poison = 2;
+  golem.intent = { kind: 'block', block: 14, label: 'Harden' };
+  const hp = golem.hp;
+  run.combat.hand = [];
+  endTurn(run);
+  // Burn+Poison bypass Block (5 HP lost); old Block expired, new 14 stands.
+  assert.equal(golem.hp, hp - 5);
+  assert.equal(golem.block, 14);
+}
+{
+  const run = newRun(7);
+  startCombat(run, ['golem'], 'battle');
+  const golem = run.combat.enemies[0];
+  golem.block = 5; golem.status.vulnerable = 1;
+  const twin = makeCard('twin'); // 4x2, vulnerable -> 6 per hit, 5 blocked
+  assert.equal(previewCardDamage(run, twin, golem), 7);
+  const ignite = makeCard('ignite'); // applies Vuln 1 itself, no damage
+  assert.equal(previewCardDamage(run, ignite, golem), 0);
+}
+{
+  const run = newRun(13);
+  run.floor = 8;
+  startCombat(run, ['bellmother'], 'boss');
+  const boss = run.combat.enemies[0];
+  boss.hp = Math.floor(boss.maxHp / 2) + 5;
+  run.combat.hand = [makeCard('heavy')];
+  run.combat.energy = 3;
+  assert.ok(playCard(run, run.combat.hand[0].uid, boss.uid)); // 17 dmg, cracks her
+  assert.equal(boss.phase2, true);
+  assert.equal(boss.strength, 2);
+  assert.ok(boss.status.vulnerable >= 2);
+}
+{
+  // Shop removal refuses to shrink the deck below the playable floor.
+  const run = newRun(21);
+  run.player.deck = run.player.deck.slice(0, 5);
+  run.player.gold = 500;
+  run.shop = { removing: true, removed: false, removePrice: 60 };
+  assert.equal(removeCardAtShop(run, run.player.deck[0].uid), false);
+  assert.equal(run.player.deck.length, 5);
+  assert.equal(run.player.gold, 500);
+}
+
+console.log('All Emberfall Reliquary logic tests passed (incl. 30 simulated full runs + revision checks).');

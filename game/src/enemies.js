@@ -61,7 +61,7 @@ export function spawnEnemy(id, rng, floorScale = 0) {
     uid: enemySeq++, id, name: def.name, kind: def.kind, hue: def.hue,
     hp, maxHp: hp, block: 0, strength: 0,
     status: { burn: 0, poison: 0, vulnerable: 0, weak: 0 },
-    intent: null, flash: 0,
+    intent: null, flash: 0, phase2: false,
   };
 }
 
@@ -76,18 +76,41 @@ export function rollIntent(enemy, rng) {
   return enemy.intent;
 }
 
-export function intentText(enemy) {
+// The exact per-hit damage an attack intent will deal tonight, after this
+// enemy's Strength and Weak and the player's Vulnerable — the same order of
+// operations combat.js applies, so the telegraph never lies.
+export function intentPerHit(enemy, playerStatus = {}) {
+  const m = enemy.intent;
+  if (!m || m.kind !== 'attack') return 0;
+  let dmg = m.dmg + (enemy.strength || 0);
+  if (enemy.status.weak > 0) dmg = Math.floor(dmg * 0.75);
+  if (playerStatus.vulnerable > 0) dmg = Math.floor(dmg * 1.5);
+  return Math.max(0, dmg);
+}
+export function intentTotal(enemy, playerStatus = {}) {
+  const m = enemy.intent;
+  if (!m || m.kind !== 'attack') return 0;
+  return intentPerHit(enemy, playerStatus) * (m.hits || 1);
+}
+
+export function intentText(enemy, playerStatus = {}) {
   const m = enemy.intent;
   if (!m) return '…';
-  const str = enemy.strength || 0;
-  if (m.kind === 'attack') return `⚔️ ${m.dmg + str}${m.hits ? `×${m.hits}` : ''}`;
+  if (m.kind === 'attack') {
+    const per = intentPerHit(enemy, playerStatus);
+    return m.hits > 1 ? `⚔️ ${per}×${m.hits} = ${per * m.hits}` : `⚔️ ${per}`;
+  }
   if (m.kind === 'block') return `🛡️ ${m.block}`;
   if (m.kind === 'buff') return `⬆️ +${m.strength} Str`;
   if (m.kind === 'debuff') return m.weak ? `🌫️ Weak ${m.weak}` : `🎯 Vuln ${m.vulnerable}`;
   return m.label;
 }
-export function intentTitle(enemy) {
+export function intentTitle(enemy, playerStatus = {}) {
   const m = enemy.intent;
   if (!m) return '';
-  return `${m.label}: ${intentText(enemy)}`;
+  const mods = [];
+  if (m.kind === 'attack' && enemy.strength) mods.push(`+${enemy.strength} Strength`);
+  if (m.kind === 'attack' && enemy.status.weak > 0) mods.push('Weak: −25%');
+  if (m.kind === 'attack' && playerStatus.vulnerable > 0) mods.push('you are Vulnerable: +50%');
+  return `${m.label}: ${intentText(enemy, playerStatus)}${mods.length ? ` (${mods.join(', ')})` : ''} — happens when you end your turn`;
 }

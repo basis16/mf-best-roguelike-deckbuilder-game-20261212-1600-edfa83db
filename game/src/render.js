@@ -2,6 +2,7 @@
 // Pure function of state; main.js wires clicks via data-action attributes.
 import { cardDef, cardText, cardName, RELICS, POTIONS } from './cards.js';
 import { intentText, intentTitle } from './enemies.js';
+import { incomingDamage, previewCardDamage } from './combat.js';
 import { NODE_META, reachableNodes } from './map.js';
 
 export const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
@@ -44,10 +45,13 @@ export function cardHtml(inst, opts = {}) {
   const def = cardDef(inst);
   const cls = ['card', `type-${def.type}`, `rarity-${def.rarity}`,
     opts.selected ? 'selected' : '', opts.disabled ? 'disabled' : '',
+    opts.shake ? 'shake' : '',
     opts.small ? 'small' : '', opts.big ? 'big' : ''].join(' ');
   const style = `--hue:${def.hue};${opts.rot !== undefined ? `--rot:${opts.rot}deg;--lift:${opts.lift || 0}px;` : ''}`;
   return `<button class="${cls}" style="${style}" ${opts.action ? `data-action="${opts.action}" data-uid="${inst.uid}"` : ''}
-    title="${esc(cardName(inst))} — ${esc(cardText(inst))}">
+    ${opts.disabled ? 'aria-disabled="true"' : ''}
+    aria-label="${esc(cardName(inst))}, cost ${def.cost}. ${esc(cardText(inst))}${opts.disabled ? ' Not enough Energy.' : ''}"
+    title="${esc(cardName(inst))} — ${esc(cardText(inst))}${opts.disabled ? ' (not enough Energy)' : ''}">
     <span class="card-cost">${def.cost}</span>
     <span class="card-name">${esc(cardName(inst))}</span>
     <span class="card-art">${def.icon}</span>
@@ -114,8 +118,12 @@ function combatScreen(state) {
   const targeting = selected && cardDef(selected).target === 'enemy';
   const enemies = c.enemies.map((e) => {
     if (e.hp <= 0) return `<div class="enemy dead"><div class="enemy-art">💨</div><div class="enemy-name">${esc(e.name)}</div><div class="dim">ash</div></div>`;
-    return `<div class="enemy ${targeting ? 'targetable' : ''}" data-action="enemy" data-uid="${e.uid}" title="${esc(intentTitle(e))}">
-      <div class="intent ${e.intent?.kind || ''}" title="Intent — what it does when you end your turn">${esc(intentText(e))}<small>${esc(e.intent?.label || '')}</small></div>
+    const preview = selected ? previewCardDamage(state, selected, e) : 0;
+    const showPreview = selected && (targeting || cardDef(selected).target === 'all') && preview > 0;
+    const kbdTarget = targeting && state.targetUid === e.uid;
+    return `<div class="enemy ${targeting ? 'targetable' : ''} ${kbdTarget ? 'kbd-target' : ''}" data-action="enemy" data-uid="${e.uid}" title="${esc(intentTitle(e, c.playerStatus))}">
+      <div class="intent ${e.intent?.kind || ''}" title="Intent — what it does when you end your turn">${esc(intentText(e, c.playerStatus))}<small>${esc(e.intent?.label || '')}</small></div>
+      ${showPreview ? `<div class="dmg-preview" title="Damage preview for ${esc(cardName(selected))}, after Block/status">${preview >= e.hp ? '💀 LETHAL' : `→ −${preview} HP`}</div>` : ''}
       <div class="enemy-art">${enemyArt(e.kind, e.hue)}${floatersHtml(state, e.uid)}</div>
       <div class="enemy-name">${esc(e.name)}${e.strength ? ` <span class="str">⬆️${e.strength}</span>` : ''}</div>
       ${hpBar(e.hp, e.maxHp)}
@@ -123,8 +131,9 @@ function combatScreen(state) {
     </div>`;
   }).join('');
   const hand = c.hand.map((inst, i) => cardHtml(inst, {
-    action: 'card', key: i + 1,
+    action: 'card', key: i === 9 ? 0 : i + 1,
     selected: inst.uid === state.selectedUid,
+    shake: inst.uid === state.shakeUid,
     disabled: cardDef(inst).cost > c.energy,
     rot: (i - (c.hand.length - 1) / 2) * 3.2,
     lift: Math.abs(i - (c.hand.length - 1) / 2) * 6 - 12,
@@ -143,6 +152,12 @@ function combatScreen(state) {
       </div>
       ${c.powers.length ? `<div class="powers">Powers: ${c.powers.map(esc).join(' · ')}</div>` : ''}
       <div class="turn-label">Turn ${c.turn} · ${c.nodeType === 'boss' ? '🔔 BOSS FIGHT' : c.nodeType === 'elite' ? '👹 Elite fight' : 'Battle'}</div>
+      ${(() => { const inc = incomingDamage(state); const through = Math.max(0, inc - c.block);
+        return inc === 0
+          ? '<div class="incoming safe">🛡️ No attack incoming</div>'
+          : through === 0
+            ? `<div class="incoming safe">🛡️ Incoming ${inc} — fully blocked</div>`
+            : `<div class="incoming danger">⚠️ Incoming ${inc} · Block ${c.block} → −${through} HP</div>`; })()}
     </div>
     <div class="enemies">${enemies}</div>
     <aside class="combat-log"><h3>Battle log</h3>${logLines}</aside>
@@ -153,8 +168,8 @@ function combatScreen(state) {
     <div class="hand">${hand || '<div class="empty-hand">No cards in hand — end your turn.</div>'}</div>
     <div class="pile discard-pile" title="Discard pile"><div class="pile-card dim-card">🂠</div><b>${c.discard.length}</b><small>Discard</small></div>
     <div class="endturn-wrap">
-      <button class="btn endturn" data-action="endturn">End Turn ⏭️</button>
-      <small>${targeting ? '🎯 Now click an enemy!' : 'Click a card · keys 1–9 · E = end turn'}</small>
+      <button class="btn endturn ${c.hand.some((h) => cardDef(h).cost <= c.energy) ? '' : 'ready'}" data-action="endturn">End Turn ⏭️</button>
+      <small>${targeting ? '🎯 Click an enemy, or ←/→ + Enter' : 'Click a card · keys 1–0 · E = end turn'}</small>
       ${c.exhaust.length ? `<small>Exhausted: ${c.exhaust.length}</small>` : ''}
     </div>
   </section>`;
@@ -291,7 +306,7 @@ function titleScreen(state) {
       <span>🗼 <b>Choose your route</b>: elites, shops, rests, events</span>
     </div>
     <button class="btn primary huge-btn" data-action="start">🏮 Begin the Climb</button>
-    <p class="dim">Mouse + keyboard (1–9 play cards, E ends turn) · Seed ${state.seed} · every run differs</p>
+    <p class="dim">Mouse + keyboard (1–0 play cards, ←/→ pick a target, Enter confirms, E ends turn) · Seed ${state.seed} · every run differs</p>
   </section>`;
 }
 

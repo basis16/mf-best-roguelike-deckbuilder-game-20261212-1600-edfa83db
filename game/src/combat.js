@@ -1,7 +1,7 @@
 // combat.js — turn-based card combat: energy, draw, block, statuses, intents.
 // All functions mutate the run state and append to its log + floating numbers.
 import { cardDef, cardFx, cardName } from './cards.js';
-import { spawnEnemy, rollIntent } from './enemies.js';
+import { spawnEnemy, rollIntent, intentTotal } from './enemies.js';
 
 let floaterSeq = 1;
 export function float(state, target, text, cls = 'dmg') {
@@ -27,7 +27,7 @@ export function startCombat(state, encounterIds, nodeType) {
     hand: [], discard: [], exhaust: [], over: null,
   };
   state.combat = combat;
-  state.selectedUid = null;
+  state.selectedUid = null; state.targetUid = null; state.shakeUid = null;
   if (hasRelic(state, 'lantern')) combat.energy += 1;
   if (hasRelic(state, 'boots')) combat.block += 8;
   for (const e of combat.enemies) rollIntent(e, rng);
@@ -45,8 +45,9 @@ export function drawCards(state, n) {
       c.discard = [];
       log(state, '🔀 Discard shuffled back into your deck.');
     }
-    if (c.hand.length < 10) c.hand.push(c.drawPile.pop());
-    else c.discard.push(c.drawPile.pop());
+    const drawn = c.drawPile.pop();
+    if (c.hand.length < 10) c.hand.push(drawn);
+    else { c.discard.push(drawn); log(state, `🂠 Hand full — ${cardName(drawn)} is discarded.`); }
   }
 }
 
@@ -64,13 +65,22 @@ export function damageEnemy(state, enemy, base, opts = {}) {
   if (enemy.hp <= 0) return 0;
   const dmg = opts.raw ? base
     : calcDamage(base, c.strength, c.playerStatus.weak, enemy.status.vulnerable);
-  const blocked = Math.min(enemy.block, dmg);
+  const blocked = opts.bypassBlock ? 0 : Math.min(enemy.block, dmg);
   enemy.block -= blocked;
   const dealt = dmg - blocked;
   enemy.hp = Math.max(0, enemy.hp - dealt);
   enemy.flash++;
   float(state, enemy.uid, dealt > 0 ? `-${dealt}` : 'Blocked', dealt > 0 ? 'dmg' : 'block');
   if (enemy.hp <= 0) { state.stats.kills++; log(state, `💀 ${enemy.name} crumbles to ash.`); }
+  else if (enemy.id === 'bellmother' && !enemy.phase2 && enemy.hp <= enemy.maxHp / 2) {
+    // Phase two: the bell cracks — she hits harder, but the crack is a window.
+    enemy.phase2 = true;
+    enemy.strength += 2;
+    enemy.status.vulnerable += 2;
+    enemy.block = 0;
+    float(state, enemy.uid, '🔔 CRACKED!', 'debuff');
+    log(state, '🔔 The Bellmother CRACKS: +2 Strength, but Vulnerable 2 — strike the crack!');
+  }
   checkCombatEnd(state);
   return dealt;
 }
@@ -87,8 +97,9 @@ export function damagePlayer(state, base, attacker) {
   float(state, 'player', dealt > 0 ? `-${dealt}` : 'Blocked!', dealt > 0 ? 'hurt' : 'block');
   if (attacker && hasRelic(state, 'thorn') && attacker.hp > 0) {
     attacker.hp = Math.max(0, attacker.hp - 3);
+    attacker.flash++;
     float(state, attacker.uid, '-3 🌵', 'dmg');
-    if (attacker.hp <= 0) state.stats.kills++;
+    if (attacker.hp <= 0) { state.stats.kills++; log(state, `🌵 Thorn Wick finishes ${attacker.name}!`); }
   }
   checkCombatEnd(state);
   return dealt;
@@ -100,6 +111,43 @@ export function checkCombatEnd(state) {
   if (state.player.hp <= 0) c.over = 'lost';
   else if (alive(c).length === 0) c.over = 'won';
   return c.over;
+}
+
+
+// Simulate a card's damage against one enemy (Strength/Weak/Vulnerable,
+// Block absorption, multi-hit, execute bonus as HP drops) without playing
+// it — the number the UI previews on a targetable enemy.
+export function previewCardDamage(state, inst, enemy) {
+  const c = state.combat, fx = cardFx(inst);
+  if (!c || !fx.damage || enemy.hp <= 0) return 0;
+  let hp = enemy.hp, block = enemy.block, loss = 0;
+  // A card that also applies Vulnerable (Ignite) lands it before the damage.
+  const vuln = enemy.status.vulnerable + (fx.vulnerable || 0);
+  for (let h = 0; h < (fx.hits || 1) && hp > 0; h++) {
+    const bonus = fx.execute && hp < enemy.maxHp / 2 ? fx.execute : 0;
+    const dmg = calcDamage(fx.damage + bonus, c.strength, c.playerStatus.weak, vuln);
+    const through = Math.max(0, dmg - block);
+    block = Math.max(0, block - dmg);
+    loss += Math.min(hp, through);
+    hp -= through;
+  }
+  return loss;
+}
+
+// Total attack damage headed at the player when the turn ends, using the
+// truthful intent maths. Enemies that Burn/Poison will finish first never
+// get their attack off, so they are excluded.
+export function incomingDamage(state) {
+  const c = state.combat;
+  if (!c || c.over) return 0;
+  let total = 0;
+  for (const e of alive(c)) {
+    const ticks = (e.status.burn > 0 ? e.status.burn + (hasRelic(state, 'coal') ? 1 : 0) : 0)
+      + (e.status.poison > 0 ? e.status.poison : 0);
+    if (ticks >= e.hp) continue;
+    total += intentTotal(e, c.playerStatus);
+  }
+  return total;
 }
 
 export function canPlay(state, inst) {
@@ -125,7 +173,7 @@ export function playCard(state, uid, targetUid = null) {
 
   c.energy -= def.cost;
   c.hand.splice(idx, 1);
-  state.selectedUid = null;
+  state.selectedUid = null; state.targetUid = null; state.shakeUid = null;
   state.stats.cardsPlayed++;
   log(state, `${def.icon} You play ${cardName(inst)}.`);
 
@@ -182,7 +230,7 @@ export function usePotion(state, index) {
 export function endTurn(state) {
   const c = state.combat;
   if (!c || c.over) return;
-  state.selectedUid = null;
+  state.selectedUid = null; state.targetUid = null; state.shakeUid = null;
   c.discard.push(...c.hand);
   c.hand = [];
   for (const e of c.enemies) if (e.status.vulnerable > 0) e.status.vulnerable--;
@@ -190,18 +238,20 @@ export function endTurn(state) {
   log(state, '— Enemy turn —');
 
   for (const e of alive(c)) {
+    // Enemy Block only lasts through the player turn it was braced against.
+    if (e.block > 0) { e.block = 0; }
     if (e.status.burn > 0) {
       const tick = e.status.burn + (hasRelic(state, 'coal') ? 1 : 0);
       e.status.burn = Math.max(0, e.status.burn - 1);
       log(state, `🔥 ${e.name} burns for ${tick}.`);
-      damageEnemy(state, e, tick, { raw: true });
+      damageEnemy(state, e, tick, { raw: true, bypassBlock: true });
       if (c.over) return;
     }
     if (e.hp > 0 && e.status.poison > 0) {
       const tick = e.status.poison;
       e.status.poison = Math.max(0, e.status.poison - 1);
       log(state, `🧪 Poison eats ${e.name} for ${tick}.`);
-      damageEnemy(state, e, tick, { raw: true });
+      damageEnemy(state, e, tick, { raw: true, bypassBlock: true });
       if (c.over) return;
     }
     if (e.hp <= 0) continue;

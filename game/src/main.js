@@ -2,7 +2,7 @@
 // Rendering is render.js, rules are combat.js/run.js; this file only connects them.
 import { newRun, enterNode, resolveCombatEnd, claimRewardCard, toMap,
   buyShopItem, removeCardAtShop, restHeal, restUpgrade, chooseEvent } from './run.js';
-import { playCard, endTurn, usePotion } from './combat.js';
+import { playCard, endTurn, usePotion, log } from './combat.js';
 import { cardDef } from './cards.js';
 import { render } from './render.js';
 import { stageShot } from './shots.js';
@@ -55,13 +55,26 @@ function clickCard(uid) {
   const c = state.combat;
   const inst = c?.hand.find((h) => h.uid === uid);
   if (!inst || resolving) return;
-  if (cardDef(inst).target === 'enemy') {
+  const def = cardDef(inst);
+  if (def.cost > c.energy) {
+    // Unplayable: shake the card and say why, instead of silently selecting it.
+    state.shakeUid = uid;
+    state.selectedUid = null; state.targetUid = null;
+    log(state, `⚡ ${def.name} costs ${def.cost} — you only have ${c.energy} Energy.`);
+    blip(140, 0.12, 'square');
+    draw();
+    return;
+  }
+  state.shakeUid = null;
+  if (def.target === 'enemy') {
     if (state.selectedUid === uid) {
-      // Second click: play it on the first living enemy.
-      const target = c.enemies.find((e) => e.hp > 0);
+      // Second click: play it on the highlighted (or first living) enemy.
+      const target = c.enemies.find((e) => e.uid === state.targetUid && e.hp > 0)
+        || c.enemies.find((e) => e.hp > 0);
       if (target && playCard(state, uid, target.uid)) blip(300, 0.1, 'sawtooth');
     } else {
       state.selectedUid = uid;
+      state.targetUid = c.enemies.find((e) => e.hp > 0)?.uid ?? null;
       blip(700, 0.05);
     }
   } else if (playCard(state, uid)) {
@@ -111,16 +124,29 @@ document.addEventListener('keydown', (event) => {
   const key = event.key.toLowerCase();
   if (key === 'escape') {
     if (state.deckView) state.deckView = false;
-    else state.selectedUid = null;
+    else { state.selectedUid = null; state.targetUid = null; }
     draw();
     return;
   }
   if (state.screen === 'title' && (key === 'enter' || key === ' ')) { actions.start(); return; }
   if (state.screen !== 'combat' || resolving) return;
   if (key === 'e' || key === ' ') { event.preventDefault(); actions.endturn(); return; }
+  // With a targeted card selected: ←/→ (or A/D) choose the enemy, Enter plays.
+  if (state.selectedUid && ['arrowleft', 'arrowright', 'a', 'd', 'enter'].includes(key)) {
+    event.preventDefault();
+    const aliveEnemies = state.combat.enemies.filter((e) => e.hp > 0);
+    if (!aliveEnemies.length) return;
+    if (key === 'enter') { clickCard(state.selectedUid); return; }
+    const dir = (key === 'arrowright' || key === 'd') ? 1 : -1;
+    const cur = Math.max(0, aliveEnemies.findIndex((e) => e.uid === state.targetUid));
+    state.targetUid = aliveEnemies[(cur + dir + aliveEnemies.length) % aliveEnemies.length].uid;
+    blip(760, 0.04);
+    draw();
+    return;
+  }
   const n = Number(key);
-  if (n >= 1 && n <= 9) {
-    const inst = state.combat.hand[n - 1];
+  if (key !== '' && n >= 0 && n <= 9) {
+    const inst = state.combat.hand[n === 0 ? 9 : n - 1];
     if (inst) clickCard(inst.uid);
   }
 });
