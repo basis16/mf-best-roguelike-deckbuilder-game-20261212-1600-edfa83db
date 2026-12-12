@@ -1,12 +1,13 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// Emberfall Reliquary hand-in (Node 22, standard library only): the game is this directory's
+// game/ folder — plain static files a desktop browser loads offline (game/index.html plus its ES
+// modules under game/src/ and game/styles.css, no library and no network request). Before copying
+// anything, this program pre-flights the deliverable it is about to hand in: the vendored dossier
+// library must be present, game/index.html must exist and be non-empty, the game tree must hold
+// only plain files, and screenshots/ must hold 3 or 4 PNG/JPEG images inside the size cap (the
+// first by name is the cover). An incomplete deliverable is refused up front with every problem
+// named, instead of failing later inside the dossier builder. A complete one is copied — game/
+// and screenshots/ — to /output, dossier.json is written there with the vendored make.fun
+// library, and a short hand-in summary is printed.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
@@ -22,11 +23,6 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
 // files, in all, or a path under game/ over 1000 bytes: game/ counts beside /output's own 1000-entry cap, its
@@ -38,17 +34,167 @@ const caps: DossierCaps = {
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
+
+// Pre-flight first, copy second: a deliverable that is missing its page, its dossier library or
+// a usable set of screenshots is refused here with every problem listed, and nothing is copied,
+// so a failed run never leaves a half-handed-in /output behind.
+const deliverable = inspectDeliverable(here, caps);
+if (deliverable.problems.length > 0) {
+  console.error(`Emberfall Reliquary hand-in refused: the deliverable beside main.ts is incomplete (${deliverable.problems.length} problem${deliverable.problems.length === 1 ? '' : 's'}):`);
+  for (const problem of deliverable.problems) console.error(`  - ${problem}`);
+  console.error('Fix the above and run again; nothing was copied to the output directory.');
+  process.exit(1);
+}
+
+mkdirSync(out, { recursive: true });
+cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+mkdirSync(join(out, 'screenshots'), { recursive: true });
+if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
 try {
-  writeFileSync(
-    join(out, 'dossier.json'),
-    buildDossier(out, caps),
-  );
+  const dossier = buildDossier(out, caps);
+  writeFileSync(join(out, 'dossier.json'), dossier);
+  console.log(handInSummary(deliverable, dossier.length, out));
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+
+// ---- Emberfall Reliquary pre-flight: validate the deliverable before handing it in ----
+
+/** One screenshot that passed pre-flight: its file name (name order makes the first the cover) and size. */
+interface ScreenshotFact {
+  name: string;
+  bytes: number;
+}
+
+/** What inspectDeliverable found beside main.ts: the counts the summary prints, plus every problem. */
+interface DeliverableReport {
+  gameFiles: number;
+  gameBytes: number;
+  screenshots: ScreenshotFact[];
+  problems: string[];
+}
+
+/** A byte count as a short human size, e.g. 458 B, 95.3 KiB, 1.2 MiB. */
+function humanBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+/**
+ * Inspect the deliverable rooted at `root` (the directory holding main.ts) without copying or
+ * writing anything. Checks, collecting every problem rather than stopping at the first:
+ *   - vendor/makefun-game.ts exists and is a non-empty plain file (the dossier library);
+ *   - game/ exists, game/index.html is a non-empty plain file within the page size cap, and the
+ *     whole game tree holds only plain files and directories (no links or special files);
+ *   - screenshots/ holds 3 to caps.screenshots.max images, each a non-empty PNG or JPEG (checked
+ *     by magic bytes, not by extension) of at most caps.screenshots.max_bytes bytes.
+ * The game file/byte totals and the screenshot list are returned for the hand-in summary; a
+ * non-empty `problems` list means the caller must refuse the hand-in.
+ */
+function inspectDeliverable(root: string, caps: DossierCaps): DeliverableReport {
+  const problems: string[] = [];
+  const statOrNull = (path: string) => {
+    try {
+      return lstatSync(path);
+    } catch {
+      return null;
+    }
+  };
+
+  const vendor = statOrNull(join(root, 'vendor', 'makefun-game.ts'));
+  if (vendor === null || !vendor.isFile()) {
+    problems.push('vendor/makefun-game.ts is missing or not a plain file (the vendored dossier library main.ts imports)');
+  } else if (vendor.size === 0) {
+    problems.push('vendor/makefun-game.ts is empty (the vendored dossier library cannot build dossier.json)');
+  }
+
+  let gameFiles = 0;
+  let gameBytes = 0;
+  const gameDir = join(root, 'game');
+  const gameStat = statOrNull(gameDir);
+  if (gameStat === null || !gameStat.isDirectory()) {
+    problems.push('game/ is missing or not a directory (the playable static game, its index.html at its root)');
+  } else {
+    const index = statOrNull(join(gameDir, 'index.html'));
+    if (index === null || !index.isFile()) {
+      problems.push('game/index.html is missing or not a plain file (the page a browser opens first)');
+    } else if (index.size === 0) {
+      problems.push('game/index.html is empty (the page a browser opens first must hold the game shell)');
+    } else if (index.size > INDEX_HTML_MAX_BYTES) {
+      problems.push(`game/index.html is ${humanBytes(index.size)}, over the ${humanBytes(INDEX_HTML_MAX_BYTES)} a page may be`);
+    }
+    // Walk the tree in name order so counts and problem order are the same on every run.
+    const walk = (rel: string): void => {
+      const entries = readdirSync(rel === '' ? gameDir : join(gameDir, rel), { withFileTypes: true })
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of entries) {
+        const path = rel === '' ? entry.name : `${rel}/${entry.name}`;
+        const st = statOrNull(join(gameDir, path));
+        if (st === null) problems.push(`game/${path} cannot be read`);
+        else if (st.isDirectory()) walk(path);
+        else if (st.isFile()) {
+          gameFiles++;
+          gameBytes += st.size;
+        } else problems.push(`game/${path} is a symbolic link or special file (game/ holds plain files and directories only)`);
+      }
+    };
+    walk('');
+    if (gameFiles === 0) problems.push('game/ holds no files at all (there is no game to hand in)');
+  }
+
+  const screenshots: ScreenshotFact[] = [];
+  const maxShots = caps.screenshots?.max ?? 4;
+  const maxShotBytes = caps.screenshots?.max_bytes ?? 262144;
+  const shotsDir = join(root, 'screenshots');
+  const shotsStat = statOrNull(shotsDir);
+  if (shotsStat === null || !shotsStat.isDirectory()) {
+    problems.push('screenshots/ is missing or not a directory (it holds 3 or 4 PNG/JPEG renders, the first by name the cover)');
+  } else {
+    const names = readdirSync(shotsDir, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of names) {
+      if (entry.name.startsWith('.')) continue;
+      const st = statOrNull(join(shotsDir, entry.name));
+      if (st === null || !st.isFile()) {
+        problems.push(`screenshots/${entry.name} is not a plain file (screenshots/ holds only the images)`);
+        continue;
+      }
+      screenshots.push({ name: entry.name, bytes: st.size });
+      if (st.size === 0) problems.push(`screenshots/${entry.name} is empty (a screenshot must be a real PNG or JPEG render)`);
+      else if (st.size > maxShotBytes) problems.push(`screenshots/${entry.name} is ${humanBytes(st.size)}, over the ${humanBytes(maxShotBytes)} per-screenshot cap`);
+      const head = Buffer.alloc(8);
+      const fd = openSync(join(shotsDir, entry.name), 'r');
+      try {
+        readSync(fd, head, 0, 8, 0);
+      } finally {
+        closeSync(fd);
+      }
+      const isPng = head.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      const isJpeg = head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+      if (st.size > 0 && !isPng && !isJpeg) problems.push(`screenshots/${entry.name} is neither a PNG nor a JPEG (checked by magic bytes, not extension)`);
+    }
+    if (screenshots.length < 3) problems.push(`screenshots/ holds ${screenshots.length} image${screenshots.length === 1 ? '' : 's'} (the hand-in needs 3 or ${maxShots})`);
+    if (screenshots.length > maxShots) problems.push(`screenshots/ holds ${screenshots.length} images (the hand-in allows at most ${maxShots}): ${screenshots.map((s) => s.name).join(', ')}`);
+  }
+
+  return { gameFiles, gameBytes, screenshots, problems };
+}
+
+/** The summary printed after a successful hand-in: what was copied, the cover, and the dossier size. */
+function handInSummary(report: DeliverableReport, dossierBytes: number, outDir: string): string {
+  const shots = report.screenshots.map((s) => `${s.name} (${humanBytes(s.bytes)})`).join(', ');
+  return [
+    `Emberfall Reliquary handed in to ${outDir}:`,
+    `  game/: ${report.gameFiles} files, ${humanBytes(report.gameBytes)} total (index.html at its root)`,
+    `  screenshots/: ${report.screenshots.length} images, cover ${report.screenshots[0]?.name ?? '(none)'} — ${shots}`,
+    `  dossier.json: ${humanBytes(dossierBytes)} (${dossierBytes} bytes), built by vendor/makefun-game.ts`,
+  ].join('\n');
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
